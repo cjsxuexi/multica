@@ -1772,6 +1772,12 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// as the Composio callback; the sealed state identifies the handshake.
 	r.Get("/api/apps/oauth/callback", h.AppsOAuthCallback)
 
+	// The daemon task-wakeup socket again under /ws/, for reverse proxies that
+	// forward WebSocket upgrades only there (the daemon retries here when
+	// /api/daemon/ws answers 400). Same auth and handler as the route below.
+	r.With(middleware.DaemonAuth(queries, patCache, daemonTokenCache, cloudPATVerifier)).
+		Get("/ws/daemon", h.DaemonWebSocket)
+
 	// Daemon API routes (require daemon token or valid user token)
 	r.Route("/api/daemon", func(r chi.Router) {
 		r.Use(middleware.DaemonAuth(queries, patCache, daemonTokenCache, cloudPATVerifier))
