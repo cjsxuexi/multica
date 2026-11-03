@@ -1154,6 +1154,19 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// the same deployment, and the only way to keep that true is
 				// for one `if` to decide both.
 				wecomOutboundOpts := []wecom.OutboundOption{}
+				// Optional allow-list: only inbox notifications on these
+				// issues (and their sub-issues) are pushed to WeCom. Unset
+				// keeps the default of pushing every one.
+				if raw := strings.TrimSpace(os.Getenv("MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST")); raw != "" {
+					ids, rejected := wecom.ParseInboxIssueAllowlist(raw)
+					if len(rejected) > 0 {
+						slog.Warn("wecom: ignoring non-UUID entries in MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST", "rejected", rejected)
+					}
+					if len(ids) > 0 {
+						wecomOutboundOpts = append(wecomOutboundOpts, wecom.WithInboxIssueAllowlist(ids, queries))
+						slog.Info("wecom integration: inbox push limited to issue allow-list", "roots", ids)
+					}
+				}
 				if store != nil {
 					wecomOutboundOpts = append(wecomOutboundOpts, wecom.WithAttachments(store))
 					h.DeclareChannelFileDelivery(string(wecom.TypeWecom))

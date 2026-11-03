@@ -255,6 +255,10 @@ services:
       # instead. zh-Hans (default) or en; an unrecognised value leaves the
       # default in place and the resolved one is logged at boot.
       MULTICA_WECOM_DEFAULT_LOCALE: ${MULTICA_WECOM_DEFAULT_LOCALE:-}
+      # Comma-separated issue UUIDs. When set, the bot pushes only inbox
+      # notifications on these issues and their sub-issues; everything else
+      # stays in the in-app inbox only. Unset (the default) pushes every one.
+      MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST: ${MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST:-}
       # Telegram bot integration. MULTICA_TELEGRAM_SECRET_KEY is the
       # opt-in: unset = integration disabled. It decrypts the
       # per-installation bot token stored in channel_installation.config

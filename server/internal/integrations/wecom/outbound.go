@@ -128,6 +128,10 @@ type Outbound struct {
 	pendingMu           sync.Mutex
 	pendingAttachments  int
 	admittedAttachments int
+
+	// inboxAllow narrows which inbox notifications are pushed. Nil (the
+	// default) pushes every one; see outbound_inbox_allowlist.go.
+	inboxAllow *inboxIssueAllowlist
 }
 
 // NewOutbound builds the WeCom outbound subscriber. senders is the same
@@ -859,6 +863,11 @@ func (o *Outbound) handleInboxNew(e events.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	if !o.inboxAllow.allows(ctx, item) {
+		o.logger.DebugContext(ctx, "wecom outbound: inbox push skipped by issue allow-list",
+			"issue_id", inboxItemIssueID(item), "recipient_id", recipientIDStr)
+		return
+	}
 	o.tryDeliverInbox(ctx, item, recipientIDStr, workspaceIDStr)
 }
 
