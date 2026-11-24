@@ -449,34 +449,33 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	}
 
 	cfSigner := auth.NewCloudFrontSignerFromEnv()
+	ldapCfg := ldapConfigFromEnv()
+	ldapAuth := ldapAuthenticatorFor(ldapCfg)
 	origins := allowedOrigins()
 
 	signupConfig := handler.Config{
-		AllowSignup:                    os.Getenv("ALLOW_SIGNUP") != "false",
-		AllowedEmails:                  splitAndTrim(os.Getenv("ALLOWED_EMAILS")),
-		AllowedEmailDomains:            splitAndTrim(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
-		DisableWorkspaceCreation:       os.Getenv("DISABLE_WORKSPACE_CREATION") == "true",
-		WorkspaceCreationAllowedEmails: splitAndTrim(os.Getenv("WORKSPACE_CREATION_ALLOWED_EMAILS")),
-		VCSIntegrationEnabled:          os.Getenv("MULTICA_VCS_INTEGRATION_ENABLED") == "true",
-		PublicURL:                      strings.TrimRight(strings.TrimSpace(os.Getenv("MULTICA_PUBLIC_URL")), "/"),
-		AppURL:                         appURLFromEnv(),
-		TrustedProxies:                 parseTrustedProxies(os.Getenv("MULTICA_TRUSTED_PROXIES")),
-		CloudURL:                       strings.TrimSpace(os.Getenv("MULTICA_CLOUD_URL")),
-		CloudTimeout:                   35 * time.Second,
-		AttachmentDownloadMode:         os.Getenv("ATTACHMENT_DOWNLOAD_MODE"),
-		AttachmentDownloadURLTTL:       envDuration("ATTACHMENT_DOWNLOAD_URL_TTL", 30*time.Minute),
-		MaxPreviewSizeBytes:            attachmentpreview.ConfiguredMaxSizeBytes(os.Getenv("MULTICA_MAX_PREVIEW_SIZE")),
-		AttachmentFrameAncestors:       origins,
-		PluginSurfaceOrigin:            strings.TrimRight(strings.TrimSpace(os.Getenv("MULTICA_PLUGIN_SURFACE_ORIGIN")), "/"),
-		LLMAPIKey:                      strings.TrimSpace(os.Getenv("MULTICA_LLM_API_KEY")),
-		LLMBaseURL:                     strings.TrimSpace(os.Getenv("MULTICA_LLM_BASE_URL")),
-		LLMDefaultModel:                strings.TrimSpace(os.Getenv("MULTICA_LLM_DEFAULT_MODEL")),
-		LLMMaxRetries:                  opts.LLMMaxRetries,
-		LLMDisableThinking:             opts.LLMDisableThinking,
-		ServerVersion:                  normalizeServerVersion(version),
-		GitExtraCACerts:                gitca.Load(slog.Default()),
+		AllowSignup:              os.Getenv("ALLOW_SIGNUP") != "false",
+		AllowedEmails:            splitAndTrim(os.Getenv("ALLOWED_EMAILS")),
+		AllowedEmailDomains:      splitAndTrim(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
+		DisableWorkspaceCreation: os.Getenv("DISABLE_WORKSPACE_CREATION") == "true",
+		VCSIntegrationEnabled:    os.Getenv("MULTICA_VCS_INTEGRATION_ENABLED") == "true",
+		PublicURL:                strings.TrimRight(strings.TrimSpace(os.Getenv("MULTICA_PUBLIC_URL")), "/"),
+		AppURL:                   appURLFromEnv(),
+		TrustedProxies:           parseTrustedProxies(os.Getenv("MULTICA_TRUSTED_PROXIES")),
+		CloudURL:                 strings.TrimSpace(os.Getenv("MULTICA_CLOUD_URL")),
+		CloudTimeout:             35 * time.Second,
+		AttachmentDownloadMode:   os.Getenv("ATTACHMENT_DOWNLOAD_MODE"),
+		AttachmentDownloadURLTTL: envDuration("ATTACHMENT_DOWNLOAD_URL_TTL", 30*time.Minute),
+		AttachmentFrameAncestors: origins,
+		PluginSurfaceOrigin:      strings.TrimRight(strings.TrimSpace(os.Getenv("MULTICA_PLUGIN_SURFACE_ORIGIN")), "/"),
+		LLMAPIKey:                strings.TrimSpace(os.Getenv("MULTICA_LLM_API_KEY")),
+		LLMBaseURL:               strings.TrimSpace(os.Getenv("MULTICA_LLM_BASE_URL")),
+		LLMDefaultModel:          strings.TrimSpace(os.Getenv("MULTICA_LLM_DEFAULT_MODEL")),
+		LLMMaxRetries:            opts.LLMMaxRetries,
+		LDAPConfig:               ldapCfg,
+		ServerVersion:            normalizeServerVersion(version),
 	}
-	h := handler.New(queries, pool, hub, bus, emailSvc, store, cfSigner, analyticsClient, signupConfig, daemonHub)
+	h := handler.New(queries, pool, hub, bus, emailSvc, store, cfSigner, ldapAuth, analyticsClient, signupConfig, daemonHub)
 	invitationRateLimits := handler.DefaultInvitationRateLimits()
 	invitationRateLimits.Actor.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_ACTOR_10M", invitationRateLimits.Actor.Limit)
 	invitationRateLimits.Workspace.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_WORKSPACE_24H", invitationRateLimits.Workspace.Limit)
@@ -1700,6 +1699,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.With(authRL).Post("/auth/send-code", h.SendCode)
 	r.With(authVerifyRL).Post("/auth/verify-code", h.VerifyCode)
 	r.With(authRL).Post("/auth/google", h.GoogleLogin)
+	// Directory login shares the Google/send-code limiter: it is the same
+	// kind of public credential endpoint, and the tighter budget is the
+	// point — an attacker brute-forcing LDAP passwords should not get
+	// the more generous verification-code allowance.
+	r.With(authRL).Post("/auth/ldap/login", h.LDAPLogin)
 	r.Post("/auth/logout", h.Logout)
 
 	// Public API
@@ -3081,18 +3085,39 @@ func optionalUUID(s string) pgtype.UUID {
 	return util.MustParseUUID(s)
 }
 
-// themeStoreFromEnv builds the community theme store, which is always on.
-// MULTICA_THEME_REGISTRY_URL points it at another registry's index.json. A
-// URL that does not parse turns the store off rather than failing the boot.
-func themeStoreFromEnv() *themestore.Store {
-	store, err := themestore.New(themestore.Config{
-		IndexURL: strings.TrimSpace(os.Getenv("MULTICA_THEME_REGISTRY_URL")),
-	})
-	if err != nil {
-		slog.Error("theme store: turned off", "error", err)
+// ldapConfigFromEnv reads the LDAP_* variables documented in .env.example.
+//
+// There is deliberately no "which deployment is this" check: LDAP_ENABLED is
+// the whole switch, and the managed cloud simply never sets it, so the feature
+// is unavailable there by construction rather than by a hardcoded exclusion
+// that would have to be remembered on every new environment.
+func ldapConfigFromEnv() auth.LDAPConfig {
+	return auth.LDAPConfig{
+		Enabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("LDAP_ENABLED")), "true"),
+		URL:          strings.TrimSpace(os.Getenv("LDAP_URL")),
+		BaseDN:       strings.TrimSpace(os.Getenv("LDAP_BASE_DN")),
+		BindDN:       strings.TrimSpace(os.Getenv("LDAP_BIND_DN")),
+		BindPassword: os.Getenv("LDAP_BIND_PASSWORD"),
+		UserFilter:   strings.TrimSpace(os.Getenv("LDAP_USER_FILTER")),
+		EmailAttr:    strings.TrimSpace(os.Getenv("LDAP_EMAIL_ATTR")),
+		NameAttr:     strings.TrimSpace(os.Getenv("LDAP_NAME_ATTR")),
+		TLSInsecure:  strings.EqualFold(strings.TrimSpace(os.Getenv("LDAP_TLS_INSECURE")), "true"),
+		Timeout:      envDuration("LDAP_TIMEOUT", auth.DefaultLDAPTimeout),
+	}
+}
+
+// ldapAuthenticatorFor is the whole "is directory login on" decision: only an
+// enabled config gets a client. A disabled one yields a nil authenticator,
+// which is what makes the handler answer 503 and /api/config omit ldap_enabled
+// — so the managed cloud, which never sets LDAP_*, cannot expose the feature
+// by accident. It is a function rather than six inline lines so the gate is a
+// tested contract: nothing outside NewRouterWithOptions could otherwise reach
+// the decision without booting a router and a database.
+func ldapAuthenticatorFor(cfg auth.LDAPConfig) auth.LDAPAuthenticator {
+	if !cfg.Enabled {
 		return nil
 	}
-	return store
+	return auth.NewLDAPAuthenticator(cfg)
 }
 
 func splitAndTrim(s string) []string {

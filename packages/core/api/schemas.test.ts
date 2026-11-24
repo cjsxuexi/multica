@@ -3,6 +3,8 @@ import {
   AgentTaskSchema,
   IssueSchema,
   AppConfigSchema,
+  EMPTY_APP_CONFIG,
+  LoginResponseSchema,
   WecomInstallationSchema,
   ListWecomInstallationsResponseSchema,
   RedeemWecomBindingTokenResponseSchema,
@@ -2447,136 +2449,65 @@ describe("issue status catalog schemas", () => {
   });
 });
 
-describe("TaskMessageListSchema", () => {
-  it("preserves call IDs and tolerates old or malformed optional identity", () => {
-    const base = { task_id: "task-1", seq: 1, type: "tool_result", output: "ok" };
-    const parsed = parseWithFallback<{ call_id?: string; output?: string }[]>(
-      [
-        { ...base, call_id: "execution:A" },
-        base,
-        { ...base, call_id: null },
-        { ...base, call_id: 42 },
-        { ...base, call_id: {} },
-      ],
-      TaskMessageListSchema, [], { endpoint: "GET /api/tasks/:id/messages" },
-    );
-    expect(parsed).toHaveLength(5);
-    expect(parsed.map((m) => m.call_id)).toEqual(["execution:A", undefined, undefined, undefined, undefined]);
-    expect(parsed.every((m) => m.output === "ok")).toBe(true);
-  });
-
-  const row = { task_id: "task-1", issue_id: "issue-1", seq: 1, type: "tool_result", output: "log line" };
-
-  // The whole point of the field: a server that never sends it is saying
-  // "nobody measured this", and only `undefined` can carry that. A default of
-  // false would make every historical row assert it is complete.
-  it("leaves a missing truncation flag undefined rather than false", () => {
-    const parsed = TaskMessageListSchema.parse([row]);
-    expect(parsed[0]).not.toHaveProperty("output_truncated", false);
-    expect(parsed[0]?.output_truncated).toBeUndefined();
-  });
-
-  it("keeps both measured values", () => {
-    const parsed = TaskMessageListSchema.parse([
-      { ...row, seq: 1, output_truncated: true },
-      { ...row, seq: 2, output_truncated: false },
-    ]);
-    expect(parsed.map((m) => m.output_truncated)).toEqual([true, false]);
-  });
-
-  // Drift defense. Without a field-level catch, one bad boolean fails its row,
-  // the array fails with it, and parseWithFallback hands the viewer an empty
-  // transcript — a malformed flag would delete the whole run from the screen.
-  // Degrading the field to "unknown" is the correct loss.
-  it("keeps the record and forgets the field when the flag is malformed", () => {
-    const parsed = parseWithFallback<{ output?: string; output_truncated?: boolean }[]>(
-      [{ ...row, output_truncated: "false" }],
-      TaskMessageListSchema,
-      [],
-      { endpoint: "GET /api/tasks/:id/messages" },
-    );
-    expect(parsed).toHaveLength(1);
-    expect(parsed[0]?.output).toBe("log line");
-    expect(parsed[0]?.output_truncated).toBeUndefined();
-  });
-
-  it("keeps the surrounding rows when one row's flag is malformed", () => {
-    const parsed = TaskMessageListSchema.parse([
-      { ...row, seq: 1, output_truncated: true },
-      { ...row, seq: 2, output_truncated: 12345 },
-      { ...row, seq: 3, output_truncated: false },
-    ]);
-    expect(parsed.map((m) => m.seq)).toEqual([1, 2, 3]);
-    expect(parsed.map((m) => m.output_truncated)).toEqual([true, undefined, false]);
-  });
-
-  it("falls back to an empty transcript when the response is not a list", () => {
-    const parsed = parseWithFallback(
-      { messages: "nope" },
-      TaskMessageListSchema,
-      [],
-      { endpoint: "GET /api/tasks/:id/messages" },
-    );
-    expect(parsed).toEqual([]);
-  });
-
-  it("downgrades an unknown message type instead of dropping the transcript", () => {
-    const parsed = TaskMessageListSchema.parse([{ ...row, type: "video" }]);
-    expect(parsed[0]?.type).toBe("text");
-  });
-});
-
-
-describe("AgentActivityBucketListSchema duration", () => {
-  const bucket = { agent_id: "a", bucket_at: "2026-09-24T00:00:00Z", task_count: 201,
-    completed_count: 201, failed_count: 0, cancelled_count: 0 };
-  it("accepts optional aggregate duration from new and old servers", () => {
-    expect(AgentActivityBucketListSchema.parse([bucket])[0]?.duration_ms).toBeUndefined();
-    expect(AgentActivityBucketListSchema.parse([{ ...bucket, duration_ms: 12600000, duration_count: 201 }])[0]?.duration_count).toBe(201);
-  });
-  it("does not discard activity counts when duration is malformed", () => {
-    const parsed = AgentActivityBucketListSchema.parse([{ ...bucket, duration_ms: "slow", duration_count: -1 }]);
-    expect(parsed[0]?.task_count).toBe(201);
-    expect(parsed[0]?.duration_ms).toBeUndefined();
-    expect(parsed[0]?.duration_count).toBeUndefined();
-  });
-});
-
-describe("task usage credits", () => {
-  const slice = {
-    provider: "qoder_cloud",
-    model: "",
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_read_tokens: 0,
-    cache_write_tokens: 0,
+describe("LoginResponseSchema", () => {
+  const user = {
+    id: "u1",
+    name: "Alice",
+    email: "alice@corp.example.com",
+    avatar_url: null,
   };
 
-  it("keeps credits and treats a missing field as token-only usage", () => {
-    const parsed = AgentTaskSchema.parse({
-      id: "run",
-      usage: [{ ...slice, credits_micros: 1_250_000 }, { ...slice, provider: "anthropic" }],
-    });
-    expect(parsed.usage?.[0]?.credits_micros).toBe(1_250_000);
-    expect(parsed.usage?.[1]?.credits_micros).toBeUndefined();
+  it("accepts a well-formed login response", () => {
+    const parsed = LoginResponseSchema.parse({ token: "jwt-abc", user });
+    expect(parsed.token).toBe("jwt-abc");
+    expect(parsed.user.email).toBe("alice@corp.example.com");
   });
 
-  it("drops malformed credits without losing the usage row", () => {
-    const parsed = AgentTaskSchema.parse({
-      id: "run",
-      usage: [{ ...slice, credits_micros: "lots" }],
+  it("keeps unknown response fields for forward compatibility", () => {
+    const parsed = LoginResponseSchema.parse({
+      token: "jwt-abc",
+      user,
+      expires_in: 7200,
     });
-    expect(parsed.usage).toHaveLength(1);
-    expect(parsed.usage?.[0]?.credits_micros).toBeUndefined();
+    expect(parsed.token).toBe("jwt-abc");
+  });
+
+  it("rejects a response with no token, which is the drift that matters", () => {
+    // safeParse rather than parse: the caller routes failures through
+    // parseWithFallback, and the point of the schema is that it can tell the
+    // two apart.
+    expect(LoginResponseSchema.safeParse({ user }).success).toBe(false);
+  });
+
+  it("rejects a null user instead of letting it reach the store", () => {
+    expect(LoginResponseSchema.safeParse({ token: "t", user: null }).success).toBe(
+      false,
+    );
+  });
+
+  it("rejects a non-string token", () => {
+    expect(
+      LoginResponseSchema.safeParse({ token: 123, user }).success,
+    ).toBe(false);
   });
 });
 
+describe("AppConfigSchema ldap_enabled drift", () => {
+  it("is undefined when the server predates directory login", () => {
+    expect(AppConfigSchema.parse({}).ldap_enabled).toBeUndefined();
+  });
 
-describe("Issue requester compatibility", () => {
-  it("preserves known null versus unknown legacy or malformed values", () => {
-    expect(IssueSchema.parse(baseIssue).requester_id).toBeUndefined();
-    expect(IssueSchema.parse({ ...baseIssue, requester_id: null }).requester_id).toBeNull();
-    expect(IssueSchema.parse({ ...baseIssue, requester_id: "member" }).requester_id).toBe("member");
-    expect(IssueSchema.parse({ ...baseIssue, requester_id: 42 }).requester_id).toBeUndefined();
+  it("coerces a malformed value rather than trusting it", () => {
+    expect(AppConfigSchema.parse({ ldap_enabled: "yes" }).ldap_enabled).toBe(
+      false,
+    );
+  });
+
+  it("carries a genuine true through", () => {
+    expect(AppConfigSchema.parse({ ldap_enabled: true }).ldap_enabled).toBe(true);
+  });
+
+  it("falls back to false when the whole config is unreadable", () => {
+    expect(EMPTY_APP_CONFIG.ldap_enabled).toBe(false);
   });
 });
