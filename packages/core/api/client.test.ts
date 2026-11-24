@@ -3132,6 +3132,541 @@ describe("clientErrorMessage", () => {
   });
 });
 
+// The wiring this exercises is the one CoreProvider installs: the client's
+// 401 hook drives the auth store's session teardown. Before MUL-7028 the hook
+// only dropped the stored token, so the shell stayed mounted with a live
+// `user` and every following request came back "missing authorization" with
+// no way for the user to get to the login page.
+describe("ApiClient session expiry", () => {
+  function makeStorage(
+    initial: Record<string, string> = {},
+  ): StorageAdapter {
+    const values = { ...initial };
+    return {
+      getItem: (key) => values[key] ?? null,
+      setItem: (key, value) => {
+        values[key] = value;
+      },
+      removeItem: (key) => {
+        delete values[key];
+      },
+    };
+  }
+
+  it("ends the session when the server rejects the credential mid-flight", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: "missing authorization" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    const storage = makeStorage({ multica_token: "live-token" });
+    // The client is constructed before the store it notifies, exactly as
+    // CoreProvider's initCore does; the hook only ever runs from a request.
+    const session: { store?: ReturnType<typeof createAuthStore> } = {};
+    const client = new ApiClient("https://api.example.test", {
+      onUnauthorized: () => session.store?.getState().sessionExpired(),
+    });
+    const store = createAuthStore({ api: client, storage });
+    session.store = store;
+    store.setState({
+      user: { id: "u1", email: "a@example.com" } as User,
+      isLoading: false,
+      status: "authenticated",
+    });
+    client.setToken("live-token");
+
+    await expect(client.listProjects()).rejects.toBeInstanceOf(ApiError);
+
+    expect(store.getState().user).toBeNull();
+    expect(store.getState().status).toBe("unauthenticated");
+    expect(store.getState().expired).toBe(true);
+    expect(storage.getItem("multica_token")).toBeNull();
+  });
+});
+
+describe("ApiClient sliding session renewal", () => {
+  function jsonResponse(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  it("validates the refresh response and falls back to 'not renewed'", async () => {
+    // A malformed body must never be read as a renewal: acting on it would
+    // hand `undefined` to the code that persists the token.
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ renewed: "yes" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await new ApiClient("https://api.example.test").refreshSession();
+
+    expect(result.renewed).toBe(false);
+    expect(result.token).toBeUndefined();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/auth/refresh");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+  });
+
+  it("returns the renewed token for a bearer client", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          token: "token-v2",
+          expires_at: "2026-10-16T00:00:00Z",
+          renewed: true,
+          check_again_in_seconds: 259200,
+        }),
+      ),
+    );
+
+    const result = await new ApiClient("https://api.example.test").refreshSession();
+
+    expect(result).toMatchObject({
+      token: "token-v2",
+      renewed: true,
+      check_again_in_seconds: 259200,
+    });
+  });
+
+  // The one case where a session renewal can invalidate a CSRF token another
+  // tab is already holding: the first renewal of a session that predates the
+  // session-bound binding. The cookie has already been replaced by then, so
+  // re-reading it and sending again is enough (MUL-7436).
+  it("retries once when a CSRF token turns out to be stale", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: "CSRF validation failed" }, 403))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.markOnboardingComplete()).resolves.toBeDefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a 403 that is a real authorization failure", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ error: "forbidden" }, 403));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after one retry rather than looping", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ error: "CSRF validation failed" }, 403));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+// This file runs in the node environment, so `document` is stubbed rather
+// than relying on jsdom — readCookie only ever reads `document.cookie`, and a
+// stub keeps these tests next to the rest of the client's coverage.
+// This file runs in the node environment, so `document` is stubbed rather
+// than relying on jsdom — readCookie only ever reads `document.cookie`, and a
+// stub keeps these tests next to the rest of the client's coverage.
+describe("ApiClient CSRF headers", () => {
+  function stubCookies(cookie: string) {
+    vi.stubGlobal("document", { cookie });
+  }
+
+  function jsonResponse(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  function capturedHeaders(fetchMock: ReturnType<typeof vi.fn>, call = 0) {
+    return (fetchMock.mock.calls[call]?.[1]?.headers ?? {}) as Record<string, string>;
+  }
+
+  // One header name, deliberately. A second one would have to be in the
+  // server's CORS allowlist, and a rolled-back server allowlists only the
+  // names it shipped with — the preflight would fail and no retry could help.
+  it("sends exactly one CSRF header, preferring the session-bound value", async () => {
+    stubCookies("multica_csrf=token-bound; multica_csrf_session=session-bound");
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await new ApiClient("https://api.example.test").markOnboardingComplete();
+
+    const headers = capturedHeaders(fetchMock);
+    expect(headers["X-CSRF-Token"]).toBe("session-bound");
+    expect(headers["X-CSRF-Session"]).toBeUndefined();
+  });
+
+  // A session that predates the session-bound cookie, and every request after
+  // a rollback, has only the token-bound value to offer.
+  it("falls back to the token-bound value when no session cookie exists", async () => {
+    stubCookies("multica_csrf=token-bound");
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await new ApiClient("https://api.example.test").markOnboardingComplete();
+
+    expect(capturedHeaders(fetchMock)["X-CSRF-Token"]).toBe("token-bound");
+  });
+
+  it("sends no CSRF header when there is no cookie to echo", async () => {
+    stubCookies("");
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await new ApiClient("https://api.example.test").markOnboardingComplete();
+
+    expect(capturedHeaders(fetchMock)["X-CSRF-Token"]).toBeUndefined();
+  });
+
+  // The rollback path end to end: a server running the previous release
+  // cannot verify the session-bound value, and the client has to discover that
+  // and switch — otherwise the user is authenticated for reads and rejected
+  // for every write.
+  it("retries with the token-bound value when the server rejects the session-bound one", async () => {
+    stubCookies("multica_csrf=token-bound; multica_csrf_session=session-bound");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: "CSRF validation failed" }, 403))
+      // A factory, not a fixed value: a Response body can only be read once,
+      // so a shared instance breaks on the second call.
+      .mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await client.markOnboardingComplete();
+
+    expect(capturedHeaders(fetchMock, 0)["X-CSRF-Token"]).toBe("session-bound");
+    expect(capturedHeaders(fetchMock, 1)["X-CSRF-Token"]).toBe("token-bound");
+  });
+
+  // ...and it stays switched, so a rolled-back server does not cost two
+  // requests per write for the rest of the session.
+  it("keeps using the token-bound value while the rejected cookie is current", async () => {
+    stubCookies("multica_csrf=token-bound; multica_csrf_session=session-bound");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: "CSRF validation failed" }, 403))
+      // A factory, not a fixed value: a Response body can only be read once,
+      // so a shared instance breaks on the second call.
+      .mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await client.markOnboardingComplete();
+    await client.markOnboardingComplete();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(capturedHeaders(fetchMock, 2)["X-CSRF-Token"]).toBe("token-bound");
+  });
+
+  // But only while it is current. A renewal or a new login replaces the
+  // session cookie, and the preferred binding is worth trying again — keying
+  // on the value rather than a boolean is what stops this oscillating once
+  // per renewal against a server that understands it perfectly well.
+  it("prefers the session-bound value again once the cookie changes", async () => {
+    stubCookies("multica_csrf=token-bound; multica_csrf_session=session-bound");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ error: "CSRF validation failed" }, 403))
+      // A factory, not a fixed value: a Response body can only be read once,
+      // so a shared instance breaks on the second call.
+      .mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new ApiClient("https://api.example.test");
+    await client.markOnboardingComplete();
+
+    stubCookies("multica_csrf=token-bound-2; multica_csrf_session=session-bound-2");
+    await client.markOnboardingComplete();
+
+    expect(capturedHeaders(fetchMock, 2)["X-CSRF-Token"]).toBe("session-bound-2");
+  });
+});
+
+// Desktop runs one ApiClient per window over one shared localStorage. Before
+// MUL-7436 each instance cached the bearer token, so a session renewed in one
+// window left every other window sending the credential it happened to be
+// holding — until that one expired and took the whole session down with it,
+// clearing tabs and drafts on the way (MUL-7028).
+describe("ApiClient shared credential across windows", () => {
+  function sharedStorage(initial: string | null) {
+    let token = initial;
+    return {
+      read: () => token,
+      write: (next: string | null) => {
+        token = next;
+      },
+    };
+  }
+
+  function jsonResponse(body: unknown, status = 200) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  function authHeaderOf(fetchMock: ReturnType<typeof vi.fn>, call: number) {
+    const headers = (fetchMock.mock.calls[call]?.[1]?.headers ?? {}) as Record<string, string>;
+    return headers["Authorization"];
+  }
+
+  it("reads the current token per request, so a renewal in one window reaches the others", async () => {
+    const storage = sharedStorage("token-v1");
+    const windowA = new ApiClient("https://api.example.test", { getToken: storage.read });
+    const windowB = new ApiClient("https://api.example.test", { getToken: storage.read });
+
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await windowB.markOnboardingComplete();
+    expect(authHeaderOf(fetchMock, 0)).toBe("Bearer token-v1");
+
+    // Window A renews; only shared storage is updated, exactly as the renewal
+    // controller does it.
+    storage.write("token-v2");
+    windowA.setToken("token-v2");
+
+    await windowB.markOnboardingComplete();
+    expect(authHeaderOf(fetchMock, 1)).toBe("Bearer token-v2");
+  });
+
+  // The other half: a request that went out with the previous credential can
+  // 401 AFTER the renewal landed. Ending the session on that would tear down
+  // one that is demonstrably alive.
+  it("ignores a 401 for a credential that has since been replaced", async () => {
+    const storage = sharedStorage("token-v1");
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient("https://api.example.test", {
+      getToken: storage.read,
+      onUnauthorized,
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      // The renewal lands while this request is in flight.
+      storage.write("token-v2");
+      return jsonResponse({ error: "invalid token" }, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it("ignores a late 401 if a bearer session started after the request", async () => {
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient("https://api.example.test", { onUnauthorized });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      client.setToken("signed-in");
+      return jsonResponse({ error: "unauthorized" }, 401);
+    }));
+
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(client.getToken()).toBe("signed-in");
+  });
+
+  // ...but a genuine expiry still ends the session: nothing replaced the
+  // credential, so the 401 is about the one still in use.
+  it("still ends the session on a 401 for the credential in use", async () => {
+    const storage = sharedStorage("token-v1");
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient("https://api.example.test", {
+      getToken: storage.read,
+      onUnauthorized,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () => jsonResponse({ error: "invalid token" }, 401)),
+    );
+
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+
+  // Cookie mode has no bearer token to compare, so the guard must not swallow
+  // its expiries.
+  it("ends the session on a 401 in cookie mode", async () => {
+    const onUnauthorized = vi.fn();
+    const client = new ApiClient("https://api.example.test", { onUnauthorized });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () => jsonResponse({ error: "invalid token" }, 401)),
+    );
+
+    await expect(client.markOnboardingComplete()).rejects.toBeInstanceOf(ApiError);
+
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ApiClient complete issue deliverables", () => {
+  it("loads a posting comment's thread and validates the comment response", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ invalid: true }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    expect(await client.listComments("issue", { thread: "historical/comment" })).toEqual([]);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue/comments?thread=historical%2Fcomment");
+  });
+
+});
+
+describe("ApiClient issue environments", () => {
+  const env = {
+    id: "env-1", issue_id: "issue-1", task_id: "task-1", source: "config", name: "web",
+    state: "running", started_at: "2026-11-10T00:00:00Z", last_seen_at: "2026-11-10T00:00:00Z",
+  };
+
+  function stub(body: unknown) {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("reads an older server's environments as read-only", async () => {
+    stub({ environments: [env] });
+    const result = await new ApiClient("https://api.example.test").listIssueEnvironments("issue-1");
+    expect(result.configs).toEqual([]);
+    expect(result.pending_starts).toEqual([]);
+    expect(result.failed_starts).toEqual([]);
+    expect(result.environments[0]).toMatchObject({
+      repo: "", excerpt: "", controllable: false, can_control: false, pending_action: null, last_action: null, origin: null,
+    });
+  });
+
+  it("drops an action record it cannot read without losing the environment", async () => {
+    stub({
+      environments: [{ ...env, controllable: true, can_control: true, pending_action: { id: "cmd-1", action: "teleport", created_at: "x" } }],
+      configs: [{ runtime_id: "rt-1", task_id: "task-1", reported_at: "x", environments: [{ repo: "app", name: "web" }] }, { bad: true }],
+      pending_starts: [{ id: "cmd-2", action: "start", status: "queued", created_at: "x" }],
+      failed_starts: [{ id: "cmd-4", action: "start", status: "expired", task_id: "task-1", created_at: "x" }, { id: "cmd-5" }],
+    });
+    const result = await new ApiClient("https://api.example.test").listIssueEnvironments("issue-1");
+    expect(result.environments[0]).toMatchObject({ controllable: true, can_control: true, pending_action: null });
+    expect(result.configs).toEqual([{ runtime_id: "rt-1", task_id: "task-1", reported_at: "x", can_control: false, environments: [{ repo: "app", name: "web", label: "", start: "" }] }]);
+    expect(result.pending_starts[0]).toMatchObject({ id: "cmd-2", status: "failed" });
+    expect(result.failed_starts).toEqual([expect.objectContaining({ id: "cmd-4", status: "expired", task_id: "task-1" })]);
+  });
+
+  it("posts a start with the run and environment it names", async () => {
+    const fetchMock = stub({ id: "cmd-3", action: "start", status: "pending", created_at: "x" });
+    const result = await new ApiClient("https://api.example.test").startIssueEnvironment("issue-1", { task_id: "task-1", repo: "app", name: "web" });
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://api.example.test/api/issues/issue-1/environments/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ task_id: "task-1", repo: "app", name: "web" });
+    expect(result).toMatchObject({ id: "cmd-3", status: "pending", output: null });
+  });
+});
+
+describe("created-by filter compatibility", () => {
+  it.each([false, true])("retries literal creator filtering on an old server (POST=%s)", async (post) => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ issues: [], total: 0 }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    await client.listIssues({ created_by_user_id: "me", ...(post ? { ids: ["issue"] } : {}) });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    if (post) {
+      expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toMatchObject({ creator_id: "me" });
+    } else {
+      expect(new URL(fetchMock.mock.calls[1]![0]).searchParams.get("creator_id")).toBe("me");
+    }
+  });
+  it("accepts a server acknowledgment without narrowing agent-created results", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ issues: [], total: 0, created_by_user_id: "me" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await new ApiClient("https://api.example.test").listIssues({ created_by_user_id: "me" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new URL(fetchMock.mock.calls[0]![0]).searchParams.get("created_by_user_id")).toBe("me");
+  });
+});
+
+
+describe("ApiClient request observer", () => {
+  afterEach(() => setApiRequestObserver(null));
+
+  function observe() {
+    const events: unknown[] = [];
+    setApiRequestObserver({
+      onStart: (request) => events.push({ phase: "start", ...request }),
+      onEnd: (result) => events.push({ phase: "end", ...result }),
+    });
+    return events;
+  }
+
+  it("reports each request's start and its status, sharing the X-Request-ID", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("[]", {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const events = observe();
+    await new ApiClient("https://api.example.test").listMembers("ws-1");
+
+    const sentId = (fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>)["X-Request-ID"];
+    expect(events).toEqual([
+      { phase: "start", requestId: sentId, method: "GET", path: "/api/workspaces/ws-1/members", body: null },
+      { phase: "end", requestId: sentId, status: 200, error: null },
+    ]);
+  });
+
+  it("reports the server's error message for a failed request", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: "version conflict" }), {
+      status: 500, headers: { "Content-Type": "application/json" },
+    })));
+    const events = observe();
+    await expect(new ApiClient("https://api.example.test").listMembers("ws-1")).rejects.toThrow();
+    expect(events[1]).toMatchObject({ phase: "end", status: 500, error: "version conflict" });
+  });
+
+  it("reports a request that never got a response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+    const events = observe();
+    await expect(new ApiClient("https://api.example.test").listMembers("ws-1")).rejects.toThrow();
+    expect(events[1]).toMatchObject({ phase: "end", status: null, error: "TypeError: Failed to fetch" });
+  });
+});
+
+// The server hides guest rows from member and invitation lists unless the
+// caller declares it can render the guest role; drop the header and the
+// members page silently loses every guest.
+describe("workspace guest lists", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["listMembers", (c: ApiClient) => c.listMembers("ws-1")],
+    ["listWorkspaceInvitations", (c: ApiClient) => c.listWorkspaceInvitations("ws-1")],
+  ])("%s advertises the guest capability", async (_name, call) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("[]", {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await call(new ApiClient("https://api.example.test"));
+
+    const init = fetchMock.mock.calls[0]?.[1] as { headers: Record<string, string> };
+    expect(init.headers["X-Client-Capabilities"]).toBe(WORKSPACE_GUESTS_CAPABILITY);
+  });
+});
+
 describe("ApiClient.loginWithLdap", () => {
   const user = {
     id: "u1",

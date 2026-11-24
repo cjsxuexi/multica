@@ -3,8 +3,6 @@ import {
   AgentTaskSchema,
   IssueSchema,
   AppConfigSchema,
-  EMPTY_APP_CONFIG,
-  LoginResponseSchema,
   WecomInstallationSchema,
   ListWecomInstallationsResponseSchema,
   RedeemWecomBindingTokenResponseSchema,
@@ -47,6 +45,8 @@ import {
   EMPTY_SNOOZED_INBOX,
   EMPTY_SEARCH_PROJECTS_RESPONSE,
   EMPTY_USER,
+  EMPTY_APP_CONFIG,
+  LoginResponseSchema,
   InboxItemListSchema,
   InboxUnreadSummarySchema,
   SnoozedInboxListSchema,
@@ -211,16 +211,16 @@ describe("ChatSessionSchema", () => {
   });
 });
 describe("IssueSchema (via ListIssuesResponseSchema)", () => {
-  // A custom status key can be derived rather than readable — "客户确认" becomes
-  // `in_review_2` — so the display name travels with it. The field has to
+  // A custom status key can be derived rather than readable 鈥?"瀹㈡埛纭" becomes
+  // `in_review_2` 鈥?so the display name travels with it. The field has to
   // survive a server that predates it, since an issue that fails validation
   // degrades to a stub rather than losing one field. (MUL-6749)
   it("carries a custom status's display name", () => {
     const parsed = ListIssuesResponseSchema.parse({
-      issues: [{ ...baseIssue, status: "in_review_2", status_name: "客户确认" }],
+      issues: [{ ...baseIssue, status: "in_review_2", status_name: "瀹㈡埛纭" }],
       total: 1,
     });
-    expect(parsed.issues[0]?.status_name).toBe("客户确认");
+    expect(parsed.issues[0]?.status_name).toBe("瀹㈡埛纭");
   });
   it("drops only a malformed status_name, keeping the issue and the list", () => {
     for (const bad of [42, { name: "x" }, ["x"], true]) {
@@ -400,7 +400,7 @@ describe("IssueSchema (via ListIssuesResponseSchema)", () => {
   it("drops unknown-shaped property values instead of failing the issue parse", () => {
     // Forward compat: a future server type (actor/relation) may ship object
     // values. That one entry must disappear; the issue and its other
-    // properties must survive — a full parse failure would blank the whole
+    // properties must survive 鈥?a full parse failure would blank the whole
     // list through parseWithFallback on installed desktop builds.
     const payload = {
       issues: [
@@ -846,7 +846,7 @@ describe("ChatDraftRestoresResponseSchema", () => {
   });
 
   it("falls back to the empty response on a malformed row", () => {
-    // A row without the consume key (id) is unusable — the whole response
+    // A row without the consume key (id) is unusable 鈥?the whole response
     // falls back and the durable rows simply stay pending server-side.
     const parsed = parseWithFallback(
       { restores: [{ chat_session_id: "s-1", content: 42 }] },
@@ -1019,7 +1019,7 @@ describe("CreateFeedbackResponseSchema", () => {
 describe("DuplicateIssueErrorBodySchema", () => {
   const valid = {
     code: "active_duplicate_issue",
-    error: "An active issue with this title already exists: MUL-12 – Login bug",
+    error: "An active issue with this title already exists: MUL-12 鈥?Login bug",
     issue: {
       id: "11111111-1111-1111-1111-111111111111",
       identifier: "MUL-12",
@@ -1062,8 +1062,8 @@ describe("DuplicateIssueErrorBodySchema", () => {
 });
 
 // `user.timezone` (Viewing tz) was added in the timezone-architecture RFC.
-// A desktop build older than the server — or a server predating the
-// `user.timezone` migration — will return a `/api/me` body with no
+// A desktop build older than the server 鈥?or a server predating the
+// `user.timezone` migration 鈥?will return a `/api/me` body with no
 // `timezone` key. The schema must not fail closed on that: the field
 // defaults to `null`, which the frontend resolves to the browser-detected
 // tz at render time.
@@ -1207,7 +1207,7 @@ describe("SquadListSchema member preview drift", () => {
 // KPI math, and string keys (date / agent_id / model) bucket the series.
 // The contract these schemas must hold: a row missing a field degrades
 // that field to a sane default rather than dropping the WHOLE array to
-// the `[]` fallback — one drifted row must not blank the entire chart.
+// the `[]` fallback 鈥?one drifted row must not blank the entire chart.
 describe("dashboard + runtime usage schema drift", () => {
   it("coerces a missing numeric field to 0 instead of dropping the array", () => {
     const parsed = DashboardUsageDailyListSchema.parse([
@@ -1295,7 +1295,7 @@ describe("dashboard + runtime usage schema drift", () => {
 
   it("defaults a missing provider to \"\" so an older server's rows still price by bare model", () => {
     // provider was added for cross-provider model disambiguation; a server
-    // predating it omits the field. The schema must fill "" (→ bare-model
+    // predating it omits the field. The schema must fill "" (鈫?bare-model
     // pricing lookup) rather than drop the row.
     expect(
       DashboardUsageDailyListSchema.parse([{ date: "2026-05-19", model: "claude-opus-4-7" }])[0]
@@ -1360,7 +1360,7 @@ describe("dashboard + runtime usage schema drift", () => {
 });
 
 // A server that never heard of worktree mode also never sends this flag, and
-// it does not reject the mode either — it drops execution_mode and answers 201,
+// it does not reject the mode either 鈥?it drops execution_mode and answers 201,
 // leaving the task to run in the user's working copy (#7113). So the absent
 // case has to parse as false, not as "unknown, probably fine".
 // An older server deletes a comment's replies with it and omits this field,
@@ -1693,7 +1693,7 @@ describe("SearchProjectsResponseSchema date drift", () => {
   });
 
   // Frontend deploys before backend: an older backend omits the new keys. The
-  // .default(null) must keep the whole batch parseable (→ null), not degrade
+  // .default(null) must keep the whole batch parseable (鈫?null), not degrade
   // it to the empty fallback and blank the search results.
   it("defaults missing start_date / due_date to null without dropping results", () => {
     const parsed = parseWithFallback(
@@ -1787,7 +1787,7 @@ describe("AutopilotQuotaUsageSchema", () => {
 });
 
 // The comment composer branches on preview.blocked to warn before sending
-// (MUL-4525 §2), so the additive field must parse and degrade gracefully.
+// (MUL-4525 搂2), so the additive field must parse and degrade gracefully.
 describe("CommentTriggerPreviewSchema.blocked", () => {
   it("parses blocked mention outcomes alongside agents", () => {
     const parsed = CommentTriggerPreviewSchema.parse({
@@ -1821,7 +1821,7 @@ describe("CommentTriggerPreviewSchema.blocked", () => {
       agents: [],
       blocked: [
         { target_type: "squad", target_id: "s1", status: "blocked", reason_code: "invocation_not_allowed" },
-        { status: "blocked" }, // missing target_id → dropped individually
+        { status: "blocked" }, // missing target_id 鈫?dropped individually
         { target_type: "agent", target_id: "a1", status: "blocked", reason_code: "runtime_offline" },
       ],
     });
@@ -1900,8 +1900,8 @@ describe("RuntimeModelListRequestSchema", () => {
   });
 
   // MUL-6961: models the runtime cannot run arrive in their OWN list. The
-  // separation is the compatibility contract — a client that never learned the
-  // field reads `models` and therefore cannot offer one — so the schema must
+  // separation is the compatibility contract 鈥?a client that never learned the
+  // field reads `models` and therefore cannot offer one 鈥?so the schema must
   // keep them apart rather than folding them together.
   it("parses unavailable models without letting them into the selectable list", () => {
     const parsed = parseWithFallback(
@@ -2063,7 +2063,7 @@ describe("IssueViewSchema", () => {
     ).toEqual([]);
   });
 
-  it("degrades a malformed detail response to null — NOT an error", () => {
+  it("degrades a malformed detail response to null 鈥?NOT an error", () => {
     // The sidebar's pinned view rows hinge on this distinction: a parse
     // fallback (null, no error) hides the row, while only a REAL 404
     // error may ever unpin. A malformed body must never destroy a pin.
@@ -2446,6 +2446,140 @@ describe("issue status catalog schemas", () => {
       { endpoint: "POST /api/issue-statuses" },
     );
     expect(parsed).toEqual(EMPTY_ISSUE_STATUS_ENTRY);
+  });
+});
+
+describe("TaskMessageListSchema", () => {
+  it("preserves call IDs and tolerates old or malformed optional identity", () => {
+    const base = { task_id: "task-1", seq: 1, type: "tool_result", output: "ok" };
+    const parsed = parseWithFallback<{ call_id?: string; output?: string }[]>(
+      [
+        { ...base, call_id: "execution:A" },
+        base,
+        { ...base, call_id: null },
+        { ...base, call_id: 42 },
+        { ...base, call_id: {} },
+      ],
+      TaskMessageListSchema, [], { endpoint: "GET /api/tasks/:id/messages" },
+    );
+    expect(parsed).toHaveLength(5);
+    expect(parsed.map((m) => m.call_id)).toEqual(["execution:A", undefined, undefined, undefined, undefined]);
+    expect(parsed.every((m) => m.output === "ok")).toBe(true);
+  });
+
+  const row = { task_id: "task-1", issue_id: "issue-1", seq: 1, type: "tool_result", output: "log line" };
+
+  // The whole point of the field: a server that never sends it is saying
+  // "nobody measured this", and only `undefined` can carry that. A default of
+  // false would make every historical row assert it is complete.
+  it("leaves a missing truncation flag undefined rather than false", () => {
+    const parsed = TaskMessageListSchema.parse([row]);
+    expect(parsed[0]).not.toHaveProperty("output_truncated", false);
+    expect(parsed[0]?.output_truncated).toBeUndefined();
+  });
+
+  it("keeps both measured values", () => {
+    const parsed = TaskMessageListSchema.parse([
+      { ...row, seq: 1, output_truncated: true },
+      { ...row, seq: 2, output_truncated: false },
+    ]);
+    expect(parsed.map((m) => m.output_truncated)).toEqual([true, false]);
+  });
+
+  // Drift defense. Without a field-level catch, one bad boolean fails its row,
+  // the array fails with it, and parseWithFallback hands the viewer an empty
+  // transcript 鈥?a malformed flag would delete the whole run from the screen.
+  // Degrading the field to "unknown" is the correct loss.
+  it("keeps the record and forgets the field when the flag is malformed", () => {
+    const parsed = parseWithFallback<{ output?: string; output_truncated?: boolean }[]>(
+      [{ ...row, output_truncated: "false" }],
+      TaskMessageListSchema,
+      [],
+      { endpoint: "GET /api/tasks/:id/messages" },
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.output).toBe("log line");
+    expect(parsed[0]?.output_truncated).toBeUndefined();
+  });
+
+  it("keeps the surrounding rows when one row's flag is malformed", () => {
+    const parsed = TaskMessageListSchema.parse([
+      { ...row, seq: 1, output_truncated: true },
+      { ...row, seq: 2, output_truncated: 12345 },
+      { ...row, seq: 3, output_truncated: false },
+    ]);
+    expect(parsed.map((m) => m.seq)).toEqual([1, 2, 3]);
+    expect(parsed.map((m) => m.output_truncated)).toEqual([true, undefined, false]);
+  });
+
+  it("falls back to an empty transcript when the response is not a list", () => {
+    const parsed = parseWithFallback(
+      { messages: "nope" },
+      TaskMessageListSchema,
+      [],
+      { endpoint: "GET /api/tasks/:id/messages" },
+    );
+    expect(parsed).toEqual([]);
+  });
+
+  it("downgrades an unknown message type instead of dropping the transcript", () => {
+    const parsed = TaskMessageListSchema.parse([{ ...row, type: "video" }]);
+    expect(parsed[0]?.type).toBe("text");
+  });
+});
+
+
+describe("AgentActivityBucketListSchema duration", () => {
+  const bucket = { agent_id: "a", bucket_at: "2026-09-24T00:00:00Z", task_count: 201,
+    completed_count: 201, failed_count: 0, cancelled_count: 0 };
+  it("accepts optional aggregate duration from new and old servers", () => {
+    expect(AgentActivityBucketListSchema.parse([bucket])[0]?.duration_ms).toBeUndefined();
+    expect(AgentActivityBucketListSchema.parse([{ ...bucket, duration_ms: 12600000, duration_count: 201 }])[0]?.duration_count).toBe(201);
+  });
+  it("does not discard activity counts when duration is malformed", () => {
+    const parsed = AgentActivityBucketListSchema.parse([{ ...bucket, duration_ms: "slow", duration_count: -1 }]);
+    expect(parsed[0]?.task_count).toBe(201);
+    expect(parsed[0]?.duration_ms).toBeUndefined();
+    expect(parsed[0]?.duration_count).toBeUndefined();
+  });
+});
+
+describe("task usage credits", () => {
+  const slice = {
+    provider: "qoder_cloud",
+    model: "",
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+  };
+
+  it("keeps credits and treats a missing field as token-only usage", () => {
+    const parsed = AgentTaskSchema.parse({
+      id: "run",
+      usage: [{ ...slice, credits_micros: 1_250_000 }, { ...slice, provider: "anthropic" }],
+    });
+    expect(parsed.usage?.[0]?.credits_micros).toBe(1_250_000);
+    expect(parsed.usage?.[1]?.credits_micros).toBeUndefined();
+  });
+
+  it("drops malformed credits without losing the usage row", () => {
+    const parsed = AgentTaskSchema.parse({
+      id: "run",
+      usage: [{ ...slice, credits_micros: "lots" }],
+    });
+    expect(parsed.usage).toHaveLength(1);
+    expect(parsed.usage?.[0]?.credits_micros).toBeUndefined();
+  });
+});
+
+
+describe("Issue requester compatibility", () => {
+  it("preserves known null versus unknown legacy or malformed values", () => {
+    expect(IssueSchema.parse(baseIssue).requester_id).toBeUndefined();
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: null }).requester_id).toBeNull();
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: "member" }).requester_id).toBe("member");
+    expect(IssueSchema.parse({ ...baseIssue, requester_id: 42 }).requester_id).toBeUndefined();
   });
 });
 

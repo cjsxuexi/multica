@@ -542,6 +542,13 @@ export function LoginPage({
           </CardContent>
         )}
         <CardContent>
+          {sessionExpired && !ldapActive && (
+            <Alert>
+              <AlertDescription>
+                {t(($) => $.errors.session_expired)}
+              </AlertDescription>
+            </Alert>
+          )}
           {ldapActive ? (
             /* Directory panel. Its own <form> with its own id, mirroring the
                email panel rather than sharing it: the two submit handlers do
