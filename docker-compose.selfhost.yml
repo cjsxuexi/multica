@@ -259,6 +259,14 @@ services:
       # notifications on these issues and their sub-issues; everything else
       # stays in the in-app inbox only. Unset (the default) pushes every one.
       MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST: ${MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST:-}
+      # Opt-in auto-retry for provider capacity/rate-limit (429-class)
+      # failures (COM-390). Each knob is independent; unset falls back to the
+      # upstream behavior for that dimension (task-column max attempts,
+      # immediate retry, uncapped backoff). All three unset = capacity
+      # failures stay terminal, as upstream.
+      MULTICA_CAPACITY_RETRY_MAX_ATTEMPTS: ${MULTICA_CAPACITY_RETRY_MAX_ATTEMPTS:-}
+      MULTICA_CAPACITY_RETRY_BASE_DELAY: ${MULTICA_CAPACITY_RETRY_BASE_DELAY:-}
+      MULTICA_CAPACITY_RETRY_MAX_DELAY: ${MULTICA_CAPACITY_RETRY_MAX_DELAY:-}
       # Telegram bot integration. MULTICA_TELEGRAM_SECRET_KEY is the
       # opt-in: unset = integration disabled. It decrypts the
       # per-installation bot token stored in channel_installation.config
