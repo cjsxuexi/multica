@@ -144,7 +144,7 @@ func (m *ldapMockDB) counts() (creates, updates int) {
 	return m.createCalls, m.updateCalls
 }
 
-// userRow satisfies sqlc's positional Scan over the 14-column user projection.
+// userRow satisfies sqlc's positional Scan over the user projection.
 type userRow struct {
 	user db.User
 	err  error
@@ -156,13 +156,15 @@ func (r *userRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
-	if len(dest) != 14 {
+	if len(dest) != 18 {
 		return errors.New("ldapMockDB: unexpected user column count")
 	}
 	// Column order mirrors the generated projection:
 	// id, name, email, avatar_url, created_at, updated_at, onboarded_at,
 	// onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason,
-	// starter_content_state, language, profile_description, timezone.
+	// starter_content_state, language, profile_description, timezone,
+	// whats_new_seen_version, star_prompt_shown_count,
+	// star_prompt_last_shown_at, star_prompt_starred_at.
 	setUUID(dest[0], r.user.ID)
 	setString(dest[1], r.user.Name)
 	setString(dest[2], r.user.Email)
@@ -176,6 +178,10 @@ func (r *userRow) Scan(dest ...any) error {
 	}
 	setString(dest[12], "")
 	setText(dest[13], pgtype.Text{})
+	setText(dest[14], pgtype.Text{})
+	setInt(dest[15], 0)
+	setTimestamp(dest[16])
+	setTimestamp(dest[17])
 	return nil
 }
 
@@ -194,6 +200,12 @@ func setString(dest any, v string) {
 func setText(dest any, v pgtype.Text) {
 	if p, ok := dest.(*pgtype.Text); ok {
 		*p = v
+	}
+}
+
+func setInt(dest any, v int32) {
+	if p, ok := dest.(*pgtype.Int4); ok {
+		*p = pgtype.Int4{Int32: v, Valid: true}
 	}
 }
 
