@@ -213,7 +213,7 @@ func (h *Handler) findOrCreateUser(ctx context.Context, email string) (db.User, 
 // registration allowlist over it would silently lock out accounts the
 // directory owns. Passing nil means "no gate"; every existing entry point
 // (verification code, Google) keeps passing checkSignupAllowed unchanged.
-func (h *Handler) findOrCreateUserGate(ctx context.Context, email string, gate func(email string, isNewUser bool) error) (user db.User, isNew bool, err error) {
+func (h *Handler) findOrCreateUserGate(ctx context.Context, email string, gate func(ctx context.Context, email string, isNewUser bool) error) (user db.User, isNew bool, err error) {
 	if auth.IsTemporarilyDisabledUserEmail(email) {
 		return db.User{}, false, auth.ErrTemporarilyDisabledUser
 	}
@@ -228,7 +228,7 @@ func (h *Handler) findOrCreateUserGate(ctx context.Context, email string, gate f
 	}
 
 	if gate != nil {
-		if err := gate(email, isNew); err != nil {
+		if err := gate(ctx, email, isNew); err != nil {
 			return db.User{}, false, err
 		}
 	}
@@ -555,6 +555,32 @@ type googleUserInfo struct {
 	Email   string `json:"email"`
 	Name    string `json:"name"`
 	Picture string `json:"picture"`
+}
+
+func writeGoogleLoginActionableError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, auth.ErrTemporarilyDisabledUser):
+		writeErrorCode(w, http.StatusForbidden, googleLoginCodeAccountDisabled, auth.TemporarilyDisabledUserError)
+	case errors.Is(err, ErrSignupProhibited):
+		writeErrorCode(w, http.StatusForbidden, googleLoginCodeSignupProhibited, ErrSignupProhibited.Error())
+	case errors.Is(err, ErrEmailNotAllowed):
+		writeErrorCode(w, http.StatusForbidden, googleLoginCodeEmailNotAllowed, ErrEmailNotAllowed.Error())
+	default:
+		var signupErr SignupError
+		if !errors.As(err, &signupErr) {
+			return false
+		}
+		// Preserve the actionable fallback for signup restrictions without a code.
+		writeError(w, http.StatusForbidden, signupErr.Error())
+	}
+	return true
+}
+
+func (h *Handler) googleHTTPClient() *http.Client {
+	if h.googleOAuthHTTPClient != nil {
+		return h.googleOAuthHTTPClient
+	}
+	return http.DefaultClient
 }
 
 // LDAPLoginRequest is the directory login payload. `username` is the

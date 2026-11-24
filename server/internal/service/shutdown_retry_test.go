@@ -18,11 +18,14 @@ func TestShutdownRetryUsesExistingBudgetAndSessionPolicy(t *testing.T) {
 		{"runtime_recovery", 1, 1, false},
 		{"cancelled", 1, 2, false},
 	} {
+		// runtime_recovery is untouched by the capacity policy, so a bare
+		// TaskService is enough as the receiver.
+		svc := &TaskService{}
 		task := db.AgentTaskQueue{Attempt: tc.attempt, MaxAttempts: tc.max, IssueID: pgtype.UUID{Valid: true}}
-		if got := retryEligible(tc.reason, task); got != tc.want {
+		if got := svc.retryEligible(tc.reason, task); got != tc.want {
 			t.Errorf("retryEligible(%s, %d/%d) = %v, want %v", tc.reason, tc.attempt, tc.max, got, tc.want)
 		}
-		if ceiling := retryAttemptCeiling(tc.reason, tc.max); ceiling != tc.max {
+		if ceiling := svc.retryAttemptCeiling(tc.reason, tc.max); ceiling != tc.max {
 			t.Errorf("%s widened budget to %d", tc.reason, ceiling)
 		}
 	}

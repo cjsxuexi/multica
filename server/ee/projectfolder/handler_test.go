@@ -53,7 +53,7 @@ func TestMain(m *testing.M) {
 	hub := realtime.NewHub()
 	go hub.Run()
 	testPool = pool
-	testHandler = handler.New(db.New(pool), pool, hub, events.New(), service.NewEmailService(), nil, nil, analytics.NoopClient{}, handler.Config{})
+	testHandler = handler.New(db.New(pool), pool, hub, events.New(), service.NewEmailService(), nil, nil, nil, analytics.NoopClient{}, handler.Config{})
 	testService = New(testHandler)
 	code := m.Run()
 	pool.Close()
