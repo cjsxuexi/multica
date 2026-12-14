@@ -96,6 +96,16 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:3000/auth/callback}
+      LDAP_ENABLED: ${LDAP_ENABLED:-false}
+      LDAP_URL: ${LDAP_URL:-}
+      LDAP_BASE_DN: ${LDAP_BASE_DN:-}
+      LDAP_BIND_DN: ${LDAP_BIND_DN:-}
+      LDAP_BIND_PASSWORD: ${LDAP_BIND_PASSWORD:-}
+      LDAP_USER_FILTER: ${LDAP_USER_FILTER:-(uid=%s)}
+      LDAP_EMAIL_ATTR: ${LDAP_EMAIL_ATTR:-mail}
+      LDAP_NAME_ATTR: ${LDAP_NAME_ATTR:-displayName}
+      LDAP_TLS_INSECURE: ${LDAP_TLS_INSECURE:-false}
+      LDAP_TIMEOUT: ${LDAP_TIMEOUT:-5s}
       S3_BUCKET: ${S3_BUCKET:-}
       S3_REGION: ${S3_REGION:-us-west-2}
       AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-}
@@ -250,6 +260,18 @@ services:
       # instead. zh-Hans (default) or en; an unrecognised value leaves the
       # default in place and the resolved one is logged at boot.
       MULTICA_WECOM_DEFAULT_LOCALE: ${MULTICA_WECOM_DEFAULT_LOCALE:-}
+      # Comma-separated issue UUIDs. When set, the bot pushes only inbox
+      # notifications on these issues and their sub-issues; everything else
+      # stays in the in-app inbox only. Unset (the default) pushes every one.
+      MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST: ${MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST:-}
+      # Opt-in auto-retry for provider capacity/rate-limit (429-class)
+      # failures (COM-390). Each knob is independent; unset falls back to the
+      # upstream behavior for that dimension (task-column max attempts,
+      # immediate retry, uncapped backoff). All three unset = capacity
+      # failures stay terminal, as upstream.
+      MULTICA_CAPACITY_RETRY_MAX_ATTEMPTS: ${MULTICA_CAPACITY_RETRY_MAX_ATTEMPTS:-}
+      MULTICA_CAPACITY_RETRY_BASE_DELAY: ${MULTICA_CAPACITY_RETRY_BASE_DELAY:-}
+      MULTICA_CAPACITY_RETRY_MAX_DELAY: ${MULTICA_CAPACITY_RETRY_MAX_DELAY:-}
       # Telegram bot integration. MULTICA_TELEGRAM_SECRET_KEY is the
       # opt-in: unset = integration disabled. It decrypts the
       # per-installation bot token stored in channel_installation.config

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { configStore } from "@multica/core/config";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { configStore } from "@multica/core/config";
 import { I18nProvider } from "@multica/core/i18n/react";
 import enCommon from "@multica/views/locales/en/common.json";
 import enAuth from "@multica/views/locales/en/auth.json";
@@ -25,6 +25,7 @@ const {
   mockIssueCliToken,
   mockListWorkspaces,
   mockListMyInvitations,
+  mockSharedLoginPage,
   mockPush,
   mockReplace,
   searchParamsState,
@@ -33,6 +34,7 @@ const {
   mockIssueCliToken: vi.fn(),
   mockListWorkspaces: vi.fn(),
   mockListMyInvitations: vi.fn(),
+  mockSharedLoginPage: vi.fn(),
   mockPush: vi.fn(),
   mockReplace: vi.fn(),
   searchParamsState: { params: new URLSearchParams() },
@@ -46,7 +48,7 @@ const {
   },
 }));
 
-// Mock next/navigation — router spies are hoisted so tests can assert
+// Mock next/navigation 鈥?router spies are hoisted so tests can assert
 // which navigation (if any) the page issued.
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush, replace: mockReplace }),
@@ -54,7 +56,7 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => searchParamsState.params,
 }));
 
-// Mock auth store — shared LoginPage uses getState().sendCode/verifyCode,
+// Mock auth store 鈥?shared LoginPage uses getState().sendCode/verifyCode,
 // web wrapper uses useAuthStore((s) => s.user/isLoading). Keep the real
 // sanitizeNextUrl so the redirect-sanitization rules are exercised rather
 // than silently drifting behind a mock reimplementation.
@@ -69,6 +71,23 @@ vi.mock("@multica/core/auth", async () => {
     { getState: () => authStateRef.state },
   );
   return { ...actual, useAuthStore };
+});
+
+// Mock the shared form so the wrapper's prop contract (what config it hands
+// down) is observable. Rendering the real form here would only duplicate
+// packages/views/auth/login-page.test.tsx.
+vi.mock("@multica/views/auth", async () => {
+  const actual =
+    await vi.importActual<typeof import("@multica/views/auth")>(
+      "@multica/views/auth",
+    );
+  return {
+    ...actual,
+    LoginPage: (props: unknown) => {
+      mockSharedLoginPage(props);
+      return null;
+    },
+  };
 });
 
 // Mock auth-cookie
@@ -103,6 +122,7 @@ describe("LoginPage", () => {
     authStateRef.state.isLoading = false;
     mockListWorkspaces.mockResolvedValue([]);
     mockListMyInvitations.mockResolvedValue([]);
+    configStore.getState().setAuthConfig({ allowSignup: true });
   });
 
   it.each([null, { id: "u1", email: "test@multica.ai" }])(
@@ -206,7 +226,30 @@ describe("LoginPage", () => {
   // packages/views/auth/login-page.test.tsx. This wrapper suite only owns web
   // platform handoff and redirect behavior.
 
-  // Regression: MUL-1080 — if the user is already authenticated on the web
+  // The directory (LDAP) tab is server-decided: the wrapper reads ldap_enabled
+  // out of /api/config via the config store and hands it down. No tab is
+  // rendered when the connected server does not offer it.
+  it("passes the server directory-login flag down to the shared form", () => {
+    configStore.getState().setAuthConfig({ allowSignup: true, ldapEnabled: true });
+
+    render(<LoginPage />, { wrapper: createWrapper() });
+
+    expect(mockSharedLoginPage).toHaveBeenCalled();
+    expect(mockSharedLoginPage.mock.calls[0]?.[0]).toMatchObject({
+      ldap: { enabled: true },
+    });
+  });
+
+  it("passes ldap.enabled false when the server does not offer directory login", () => {
+    render(<LoginPage />, { wrapper: createWrapper() });
+
+    expect(mockSharedLoginPage).toHaveBeenCalled();
+    expect(mockSharedLoginPage.mock.calls[0]?.[0]).toMatchObject({
+      ldap: { enabled: false },
+    });
+  });
+
+  // Regression: MUL-1080 鈥?if the user is already authenticated on the web
   // and the Desktop app redirects them to /login?platform=desktop, the web
   // must exchange the cookie session for a bearer token and hand it off via
   // the multica:// deep link, not silently redirect to the workspace page.
@@ -246,7 +289,7 @@ describe("LoginPage", () => {
     }
   });
 
-  // Regression: #5009 — the "already authenticated on arrival" effect used to
+  // Regression: #5009 鈥?the "already authenticated on arrival" effect used to
   // fire for fresh form logins too. verifyCode writes `user` while handleVerify
   // is still fetching the workspace list, so the effect read an empty cache and
   // raced handleSuccess with replace("/workspaces/new"); depending on the
@@ -260,12 +303,12 @@ describe("LoginPage", () => {
     };
 
     it("does not redirect from the arrival effect when the user logs in via the form", async () => {
-      // Auth settles as logged-out first — the page latches "any user from
+      // Auth settles as logged-out first 鈥?the page latches "any user from
       // now on came from the form".
       const wrapper = createWrapper();
       const { rerender } = render(<LoginPage />, { wrapper });
       // verifyCode set the user; the workspace list fetch is still in flight
-      // (cache cold). The arrival effect must stay silent — handleSuccess
+      // (cache cold). The arrival effect must stay silent 鈥?handleSuccess
       // owns this navigation.
       authStateRef.state.user = onboardedUser;
       rerender(<LoginPage />);

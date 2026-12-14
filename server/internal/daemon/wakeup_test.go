@@ -126,6 +126,67 @@ func TestRunTaskWakeupConnectionSignalsDisconnect(t *testing.T) {
 	}
 }
 
+func TestRunTaskWakeupConnectionFallsBackToWSAliasOn400(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	connected := make(chan string, 1)
+	closeConnection := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Mimic a reverse proxy that strips Upgrade outside /ws/: the
+		// primary path answers 400, the alias upgrades.
+		if r.URL.Path != taskWakeupAltPath {
+			http.Error(w, "not a websocket handshake", http.StatusBadRequest)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		connected <- r.URL.RawQuery
+		<-closeConnection
+		conn.Close()
+	}))
+	defer srv.Close()
+
+	d := New(Config{ServerBaseURL: srv.URL, HeartbeatInterval: time.Hour}, slog.Default())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.runTaskWakeupConnection(context.Background(), []string{"runtime-1"}, make(chan taskWakeup, 2), make(chan struct{}))
+		errCh <- err
+	}()
+
+	select {
+	case q := <-connected:
+		if q != "runtime_ids=runtime-1" {
+			t.Fatalf("alias query = %q, want runtime_ids=runtime-1", q)
+		}
+	case err := <-errCh:
+		t.Fatalf("connection failed instead of falling back: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("websocket did not connect via the /ws/daemon alias")
+	}
+	close(closeConnection)
+	<-errCh
+}
+
+func TestRunTaskWakeupConnectionDoesNotFallBackOnAuthFailure(t *testing.T) {
+	var altHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == taskWakeupAltPath {
+			altHits++
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	d := New(Config{ServerBaseURL: srv.URL, HeartbeatInterval: time.Hour}, slog.Default())
+	if _, err := d.runTaskWakeupConnection(context.Background(), nil, make(chan taskWakeup, 2), make(chan struct{})); err == nil {
+		t.Fatal("expected a handshake error")
+	}
+	if altHits != 0 {
+		t.Fatalf("alias dialed %d times on a 401; want 0", altHits)
+	}
+}
+
 func TestRunTaskWakeupConnectionRoutesTaskSupplementHint(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 	sendHint := make(chan struct{})

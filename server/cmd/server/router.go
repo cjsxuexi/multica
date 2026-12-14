@@ -312,6 +312,12 @@ type RouterOptions struct {
 	// EmailService optionally overrides the default service.NewEmailService()
 	// instance (primarily for integration tests capturing verification codes).
 	EmailService *service.EmailService
+	// CapacityRetryPolicy opts the deployment into retrying provider
+	// capacity/rate-limit failures (MULTICA_CAPACITY_RETRY_*). The zero value
+	// keeps the upstream behavior of terminating on those failures. Read via
+	// capacityRetryPolicyFromEnv in main.go and injected here so the wiring
+	// stays in one place.
+	CapacityRetryPolicy service.CapacityRetryPolicy
 }
 
 func buildChannelSupervisor(
@@ -477,6 +483,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	}
 
 	cfSigner := auth.NewCloudFrontSignerFromEnv()
+	ldapCfg := ldapConfigFromEnv()
+	ldapAuth := ldapAuthenticatorFor(ldapCfg)
 	origins := allowedOrigins()
 
 	signupConfig := handler.Config{
@@ -502,10 +510,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		LLMDefaultModel:                strings.TrimSpace(os.Getenv("MULTICA_LLM_DEFAULT_MODEL")),
 		LLMMaxRetries:                  opts.LLMMaxRetries,
 		LLMDisableThinking:             opts.LLMDisableThinking,
+		LDAPConfig:                     ldapCfg,
 		ServerVersion:                  normalizeServerVersion(version),
 		GitExtraCACerts:                gitca.Load(slog.Default()),
 	}
-	h := handler.New(queries, pool, hub, bus, emailSvc, store, cfSigner, analyticsClient, signupConfig, daemonHub)
+	h := handler.New(queries, pool, hub, bus, emailSvc, store, cfSigner, ldapAuth, analyticsClient, signupConfig, daemonHub)
 	invitationRateLimits := handler.DefaultInvitationRateLimits()
 	invitationRateLimits.Actor.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_ACTOR_10M", invitationRateLimits.Actor.Limit)
 	invitationRateLimits.Workspace.Limit = envNonNegativeInt("RATE_LIMIT_INVITATION_WORKSPACE_24H", invitationRateLimits.Workspace.Limit)
@@ -529,6 +538,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	h.ThemeStore = themeStoreFromEnv()
 	h.TaskService.FeatureFlags = opts.FeatureFlags
 	h.TaskService.Metrics = opts.BusinessMetrics
+	h.TaskService.CapacityRetryPolicy = opts.CapacityRetryPolicy
 	h.IssueService.Metrics = opts.BusinessMetrics
 	if signupConfig.CloudURL != "" && signupConfig.CloudServiceToken == "" {
 		// Cloud rejects unauthenticated calls, so Billing, entitlement policy
@@ -1207,6 +1217,19 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// the same deployment, and the only way to keep that true is
 				// for one `if` to decide both.
 				wecomOutboundOpts := []wecom.OutboundOption{}
+				// Optional allow-list: only inbox notifications on these
+				// issues (and their sub-issues) are pushed to WeCom. Unset
+				// keeps the default of pushing every one.
+				if raw := strings.TrimSpace(os.Getenv("MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST")); raw != "" {
+					ids, rejected := wecom.ParseInboxIssueAllowlist(raw)
+					if len(rejected) > 0 {
+						slog.Warn("wecom: ignoring non-UUID entries in MULTICA_WECOM_INBOX_ISSUE_ALLOWLIST", "rejected", rejected)
+					}
+					if len(ids) > 0 {
+						wecomOutboundOpts = append(wecomOutboundOpts, wecom.WithInboxIssueAllowlist(ids, queries))
+						slog.Info("wecom integration: inbox push limited to issue allow-list", "roots", ids)
+					}
+				}
 				if store != nil {
 					wecomOutboundOpts = append(wecomOutboundOpts, wecom.WithAttachments(store))
 					h.DeclareChannelFileDelivery(string(wecom.TypeWecom))
@@ -1765,6 +1788,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	r.With(authRL).Post("/auth/send-code", h.SendCode)
 	r.With(authVerifyRL).Post("/auth/verify-code", h.VerifyCode)
 	r.With(authRL).Post("/auth/google", h.GoogleLogin)
+	// Directory login shares the Google/send-code limiter: it is the same
+	// kind of public credential endpoint, and the tighter budget is the
+	// point — an attacker brute-forcing LDAP passwords should not get
+	// the more generous verification-code allowance.
+	r.With(authRL).Post("/auth/ldap/login", h.LDAPLogin)
 	r.Post("/auth/logout", h.Logout)
 
 	// Public API
@@ -1819,6 +1847,12 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// Remote MCP app OAuth callback (MUL-9792). Public for the same reason
 	// as the Composio callback; the sealed state identifies the handshake.
 	r.Get("/api/apps/oauth/callback", h.AppsOAuthCallback)
+
+	// The daemon task-wakeup socket again under /ws/, for reverse proxies that
+	// forward WebSocket upgrades only there (the daemon retries here when
+	// /api/daemon/ws answers 400). Same auth and handler as the route below.
+	r.With(middleware.DaemonAuth(queries, patCache, daemonTokenCache)).
+		Get("/ws/daemon", h.DaemonWebSocket)
 
 	// Daemon API routes (require daemon token or valid user token)
 	r.Route("/api/daemon", func(r chi.Router) {
@@ -3346,6 +3380,41 @@ func themeStoreFromEnv() *themestore.Store {
 		return nil
 	}
 	return store
+}
+
+// ldapConfigFromEnv reads the LDAP_* variables documented in .env.example.
+//
+// There is deliberately no "which deployment is this" check: LDAP_ENABLED is
+// the whole switch, and the managed cloud simply never sets it, so the feature
+// is unavailable there by construction rather than by a hardcoded exclusion
+// that would have to be remembered on every new environment.
+func ldapConfigFromEnv() auth.LDAPConfig {
+	return auth.LDAPConfig{
+		Enabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("LDAP_ENABLED")), "true"),
+		URL:          strings.TrimSpace(os.Getenv("LDAP_URL")),
+		BaseDN:       strings.TrimSpace(os.Getenv("LDAP_BASE_DN")),
+		BindDN:       strings.TrimSpace(os.Getenv("LDAP_BIND_DN")),
+		BindPassword: os.Getenv("LDAP_BIND_PASSWORD"),
+		UserFilter:   strings.TrimSpace(os.Getenv("LDAP_USER_FILTER")),
+		EmailAttr:    strings.TrimSpace(os.Getenv("LDAP_EMAIL_ATTR")),
+		NameAttr:     strings.TrimSpace(os.Getenv("LDAP_NAME_ATTR")),
+		TLSInsecure:  strings.EqualFold(strings.TrimSpace(os.Getenv("LDAP_TLS_INSECURE")), "true"),
+		Timeout:      envDuration("LDAP_TIMEOUT", auth.DefaultLDAPTimeout),
+	}
+}
+
+// ldapAuthenticatorFor is the whole "is directory login on" decision: only an
+// enabled config gets a client. A disabled one yields a nil authenticator,
+// which is what makes the handler answer 503 and /api/config omit ldap_enabled
+// — so the managed cloud, which never sets LDAP_*, cannot expose the feature
+// by accident. It is a function rather than six inline lines so the gate is a
+// tested contract: nothing outside NewRouterWithOptions could otherwise reach
+// the decision without booting a router and a database.
+func ldapAuthenticatorFor(cfg auth.LDAPConfig) auth.LDAPAuthenticator {
+	if !cfg.Enabled {
+		return nil
+	}
+	return auth.NewLDAPAuthenticator(cfg)
 }
 
 func splitAndTrim(s string) []string {

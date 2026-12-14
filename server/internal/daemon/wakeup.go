@@ -135,7 +135,17 @@ func (d *Daemon) runTaskWakeupConnection(ctx context.Context, runtimeIDs []strin
 		// which case the handshake trusts them like the HTTP client does.
 		TLSClientConfig: httptransport.TLSClientConfig(),
 	}
-	conn, _, err := dialer.DialContext(ctx, wsURL, headers)
+	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusBadRequest {
+		// A 400 handshake means something in front of the server dropped the
+		// Upgrade header — typically a reverse proxy that only forwards
+		// WebSocket upgrades under /ws/. Retry on the alias the server also
+		// serves there before falling back to HTTP polling.
+		altURL, altErr := taskWakeupURLAt(d.cfg.ServerBaseURL, taskWakeupAltPath, runtimeIDs)
+		if altErr == nil {
+			conn, _, err = dialer.DialContext(ctx, altURL, headers)
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -538,7 +548,15 @@ func (d *Daemon) signalTaskWakeup(taskWakeups chan<- taskWakeup, runtimeID strin
 	}
 }
 
+// taskWakeupAltPath is the same daemon socket mounted under /ws/, for
+// deployments whose reverse proxy only forwards WebSocket upgrades there.
+const taskWakeupAltPath = "/ws/daemon"
+
 func taskWakeupURL(baseURL string, runtimeIDs []string) (string, error) {
+	return taskWakeupURLAt(baseURL, "/api/daemon/ws", runtimeIDs)
+}
+
+func taskWakeupURLAt(baseURL, path string, runtimeIDs []string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {
 		return "", fmt.Errorf("invalid daemon server URL: %w", err)
@@ -553,7 +571,7 @@ func taskWakeupURL(baseURL string, runtimeIDs []string) (string, error) {
 		return "", fmt.Errorf("daemon server URL must use http, https, ws, or wss")
 	}
 
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/daemon/ws"
+	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawPath = ""
 	q := u.Query()
 	ids := append([]string(nil), runtimeIDs...)

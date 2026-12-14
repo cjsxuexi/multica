@@ -77,7 +77,7 @@ func TestDuplicateOriginalsResolveInOneReadPerPage(t *testing.T) {
 	}
 	spy := &issueRefSpy{inner: testPool}
 	h := New(db.New(spy), testPool, testHandler.Hub, testHandler.Bus, testHandler.EmailService,
-		nil, nil, analytics.NoopClient{}, Config{})
+		nil, nil, nil, analytics.NoopClient{}, Config{})
 
 	project := dbfx.Project(t, "dup-originals-page")
 	inProject := func(cols testutil.Cols) testutil.Cols {

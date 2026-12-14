@@ -57,11 +57,12 @@ type AppConfig struct {
 	// defaults absent to false (hidden).
 	VCSIntegrationAvailable bool `json:"vcs_integration_available,omitempty"`
 
-	// ThemeStoreEnabled tells the app it can browse and install community
-	// themes through /api/theme-store. Omitted when the store could not start
-	// (an invalid MULTICA_THEME_REGISTRY_URL), and older servers omit it too,
-	// so the app shows no Browse entry and makes no store requests.
-	ThemeStoreEnabled bool `json:"theme_store_enabled,omitempty"`
+	// LdapEnabled mirrors whether this deployment configured a corporate
+	// directory, so the login screen can offer the account/password tab at all.
+	// Omitted when false for the same reason as vcs_integration_available: the
+	// managed cloud and every older client keep the previous response shape, and
+	// the UI reads an absent field as "not available" rather than guessing.
+	LdapEnabled bool `json:"ldap_enabled,omitempty"`
 
 	// PostHog public config for the frontend. The key is the same Project
 	// API Key the backend uses; returning it here (instead of baking it
@@ -159,7 +160,9 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 	config.DaemonServerURL, config.DaemonAppURL = daemonSetupURLsFromEnv()
 	config.DaemonSetupTarget = "self_host"
 	config.VCSIntegrationAvailable = h.cfg.VCSIntegrationEnabled
-	config.ThemeStoreEnabled = h.ThemeStore != nil
+	// The authenticator, not the config struct, is the authority: it is only
+	// constructed when LDAP_ENABLED was truly set at boot.
+	config.LdapEnabled = h.LDAPAuth != nil
 	config.FeatureFlags = featureflags.EvaluateFrontendPublicFlags(r.Context(), h.FeatureFlags)
 	config.FeatureFlags[WorkspaceGuestsConfigKey] = h.guestsReleased(r.Context())
 	// Only surface the build version on self-hosted deployments. The managed
